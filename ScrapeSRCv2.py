@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from speedruncompy.endpoints import GetGameData, GetGameLeaderboard2
+from speedruncompy.exceptions import RateLimitExceeded
 
 logging.getLogger("speedruncompy").setLevel(logging.ERROR)
 
@@ -49,14 +50,19 @@ def _raw_json(request):
     return json.loads(content)
 
 def _once(request):
-    try:
-        return request.perform_sync()
-    except ValidationError:
-        return _raw_json(request)
+    for attempt in range(4):
+        try:
+            return request.perform_sync()
+        except ValidationError:
+            return _raw_json(request)
+        except RateLimitExceeded:
+            if attempt == 3:
+                raise
+            time.sleep(10 * (attempt + 1))
 
 def perform(request):
     result = _once(request)
-    time.sleep(2)
+    time.sleep(0.6)
     return _as_dict(result)
 
 class Run:
@@ -69,11 +75,11 @@ class Run:
     def to_dict(self):
         return self.data
 
-def process_page(gameId, categoryId, page):
+def process_page(gameId, categoryId, page, levelId=None):
     global incomplete
     try:
         res = perform(GetGameLeaderboard2(
-            gameId, categoryId, obsolete=1, video=1, verified=1, page=page
+            gameId, categoryId, levelId=levelId, obsolete=1, video=1, verified=1, page=page
         ))
         
         runs = res.get("runList") or []
@@ -86,13 +92,13 @@ def process_page(gameId, categoryId, page):
         return int(res["pagination"]["pages"])
     except Exception as e:
         incomplete = True
-        print(f"page failed game={gameId} category={categoryId} page={page}: {e}")
+        print(f"page failed game={gameId} category={categoryId} level={levelId} page={page}: {e}")
         return 0
 
-def process_category(gameId, categoryId):
-    total_pages = process_page(gameId, categoryId, 1)
+def process_category(gameId, categoryId, levelId=None):
+    total_pages = process_page(gameId, categoryId, 1, levelId=levelId)
     for p in range(2, total_pages + 1):
-        process_page(gameId, categoryId, p)
+        process_page(gameId, categoryId, p, levelId=levelId)
 
 def process_game(gameId):
     global incomplete
@@ -105,8 +111,16 @@ def process_game(gameId):
     if not data: 
         return
 
+    levels = [l["id"] for l in (data.get("levels") or []) if not l.get("archived")]
+
     for c in data["categories"]:
-        process_category(gameId, c["id"])
+        if c.get("archived"):
+            continue
+        if c.get("isPerLevel"):
+            for lid in levels:
+                process_category(gameId, c["id"], levelId=lid)
+        else:
+            process_category(gameId, c["id"])
 
 def main():
     global current_list, incomplete
