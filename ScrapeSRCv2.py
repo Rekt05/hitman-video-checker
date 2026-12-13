@@ -1,15 +1,13 @@
 import json
-import logging
 import sys
 import time
 from pathlib import Path
 
-from pydantic import ValidationError
+import requests
 
-from speedruncompy.endpoints import GetGameData, GetGameLeaderboard2
-from speedruncompy.exceptions import RateLimitExceeded
-
-logging.getLogger("speedruncompy").setLevel(logging.ERROR)
+API = "https://www.speedrun.com/api/v1"
+PAGE_SIZE = 200
+MAX_OFFSET = 9800
 
 games = {
     "j1ne5891": {"name": "Main Board", "path": Path("MainBoard.json")},
@@ -23,125 +21,135 @@ combined = Path("CombinedBoards.json")
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+session = requests.Session()
+session.headers.update({"User-Agent": "hitman-video-checker"})
+
 current_list = []
 all_list = []
 incomplete = False
-_warned_raw = False
 
-def _as_dict(result):
-    if isinstance(result, dict):
-        return result
-    dump = getattr(result, "model_dump", None)
-    if callable(dump):
-        return dump()
-    return result
+def get_json(path, params=None):
+    url = f"{API}{path}"
+    for attempt in range(5):
+        resp = session.get(url, params=params, timeout=30)
+        time.sleep(0.65)
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After") or 15 * (attempt + 1))
+            time.sleep(wait)
+            continue
+        if resp.status_code >= 500:
+            time.sleep(5 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
 
-def _raw_json(request):
-    global _warned_raw
-    raw = getattr(request, "response", None)
-    if not raw:
-        raise RuntimeError("src response model rejected payload")
-    content = raw[0]
-    if isinstance(content, bytes):
-        content = content.decode()
-    if not _warned_raw:
-        print("src response model stale", flush=True)
-        _warned_raw = True
-    return json.loads(content)
+def extract_video(run):
+    videos = run.get("videos")
+    if not videos:
+        return None
+    links = videos.get("links") or []
+    if links:
+        return links[-1].get("uri")
+    return videos.get("text")
 
-def _once(request):
-    for attempt in range(4):
-        try:
-            return request.perform_sync()
-        except ValidationError:
-            return _raw_json(request)
-        except RateLimitExceeded:
-            if attempt == 3:
-                raise
-            time.sleep(10 * (attempt + 1))
+def has_next_page(pagination):
+    for link in pagination.get("links") or []:
+        if link.get("rel") == "next":
+            return True
+    return False
 
-def perform(request):
-    result = _once(request)
-    time.sleep(0.6)
-    return _as_dict(result)
-
-class Run:
-    def __init__(self, run_data):
-        self.data = {
-            "weblink": f"https://www.speedrun.com/run/{run_data.get('id')}",
-            "video": run_data.get("video")
-        }
-
-    def to_dict(self):
-        return self.data
-
-def process_page(gameId, categoryId, page, levelId=None):
+def fetch_runs(base_params, seen):
     global incomplete
-    try:
-        res = perform(GetGameLeaderboard2(
-            gameId, categoryId, levelId=levelId, obsolete=1, video=1, verified=1, page=page
-        ))
-        
-        runs = res.get("runList") or []
+    offset = 0
+    while True:
+        params = {**base_params, "max": PAGE_SIZE, "offset": offset}
+        try:
+            res = get_json("/runs", params=params)
+        except Exception as e:
+            incomplete = True
+            print(f"page failed params={params}: {e}")
+            return False
 
-        for r in runs:
-            run_item = Run(r).to_dict()
-            current_list.append(run_item)
-            all_list.append(run_item)
+        for r in res.get("data") or []:
+            rid = r.get("id")
+            if not rid or rid in seen:
+                continue
+            video = extract_video(r)
+            if not video:
+                continue
+            seen.add(rid)
+            item = {
+                "weblink": f"https://www.speedrun.com/run/{rid}",
+                "video": video
+            }
+            current_list.append(item)
+            all_list.append(item)
 
-        return int(res["pagination"]["pages"])
-    except Exception as e:
-        incomplete = True
-        print(f"page failed game={gameId} category={categoryId} level={levelId} page={page}: {e}")
-        return 0
-
-def process_category(gameId, categoryId, levelId=None):
-    total_pages = process_page(gameId, categoryId, 1, levelId=levelId)
-    for p in range(2, total_pages + 1):
-        process_page(gameId, categoryId, p, levelId=levelId)
+        pagination = res.get("pagination") or {}
+        if not has_next_page(pagination):
+            return False
+        if offset >= MAX_OFFSET:
+            return True
+        offset += PAGE_SIZE
 
 def process_game(gameId):
     global incomplete
     try:
-        data = perform(GetGameData(gameId))
+        cats = get_json(f"/games/{gameId}/categories").get("data") or []
     except Exception as e:
         incomplete = True
-        print(f"game data failed game={gameId}: {e}")
-        return
-    if not data: 
+        print(f"categories failed game={gameId}: {e}")
         return
 
-    levels = [l["id"] for l in (data.get("levels") or []) if not l.get("archived")]
+    seen = set()
+    levels = None
 
-    for c in data["categories"]:
-        if c.get("archived"):
+    for c in cats:
+        base = {
+            "game": gameId,
+            "category": c["id"],
+            "status": "verified",
+            "orderby": "submitted",
+            "direction": "asc"
+        }
+        hit_cap = fetch_runs(base, seen)
+        if not hit_cap:
             continue
-        if c.get("isPerLevel"):
-            for lid in levels:
-                process_category(gameId, c["id"], levelId=lid)
+
+        if c.get("type") == "per-level":
+            if levels is None:
+                try:
+                    levels = get_json(f"/games/{gameId}/levels").get("data") or []
+                except Exception as e:
+                    incomplete = True
+                    print(f"levels failed game={gameId}: {e}")
+                    return
+            for lvl in levels:
+                fetch_runs({**base, "level": lvl["id"]}, seen)
         else:
-            process_category(gameId, c["id"])
+            fetch_runs({**base, "direction": "desc"}, seen)
 
 def main():
     global current_list, incomplete
     ok = True
-    
+
     for gid, info in games.items():
-        print(f"Scraping {info['name']}")
-        
+        print(f"Scraping {info['name']}", flush=True)
+
         current_list = []
         incomplete = False
         process_game(gid)
 
         if incomplete:
             ok = False
-            print(f"{info['name']} incomplete, file left unchanged\n")
+            print(f"{info['name']} incomplete, file left unchanged\n", flush=True)
             continue
-        
+
         with open(info["path"], "w", encoding="utf-8") as f:
             json.dump(current_list, f, indent=2)
-            
-        print(f"{info['name']} completed with {len(current_list)} runs\n")
+
+        print(f"{info['name']} completed with {len(current_list)} runs\n", flush=True)
 
     if not ok:
         print("combined file left unchanged")
